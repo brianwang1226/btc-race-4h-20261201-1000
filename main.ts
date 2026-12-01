@@ -1,194 +1,229 @@
-// BTC scalp race bot (agent-fun/bars-replay/v1) — btc-race-4h-20261201-1000.
+// BTC scalp race bot — btc-race-4h-20261201-1000
 //
-// Two legs, one position, all in CBBTC/USDC with $1,000 of paper money:
+// Two independent legs share one long-only CBBTC position against $1,000 paper
+// USDC. Every amount is an integer in micro-USDC (quote units); every price is
+// an integer at the symbol's price scale. No network, no wall clock, no
+// randomness: the same bars always produce the same orders.
 //
-//  - CORE (two-tranche momentum): the dev window trends up +2.9% with
-//    chop, so the core buys early on 90-minute momentum — tranche 1 (half
-//    the free cash) when the 90-bar return tops +0.1%, tranche 2 (the rest)
-//    when it tops +1.0% — and exits the whole core when the 90-bar return
-//    falls under -1.2%. It stays invested through chop and only steps
-//    aside on a real down-move. Wide exit, so it does not churn.
-//  - OVERLAY (paced $100 scalp): the race needs at least 20 trades per
-//    240 bars, so a $100 scalp cycles on 1-minute returns — buy a minute
-//    down 4 bps or more, sell on a minute up 15 bps or more, or after 20
-//    bars held. A pace keeper counts filled trades against a target of 26
-//    per 240 bars: behind pace it buys on a 2 bp dip and sells after 6
-//    bars, ahead of pace it waits for a 5 bp dip. Each round trip costs
-//    about 15 bps at $100 size, so the scalp is kept at the $100 minimum
-//    and the core keeps a $100 cash reserve for it.
+// Leg A — trend rider. Watches the return over the last 90 closed bars.
+//   * return above +0.10%  -> deploy half of the deployable cash
+//   * return above +1.00%  -> deploy the rest of the deployable cash
+//   * return below -1.20%  -> liquidate the whole trend leg
+//   In between it sits still, riding chop instead of churning on it.
+// Leg B — paced dip scalper. Buys exactly $100 whenever a single minute
+// drops hard enough, sells on a quick pop or after a fixed hold. A pace
+// keeper compares filled trades against 26 per 240 bars and loosens or
+// tightens the dip trigger so the bot stays near that cadence.
 //
-// Everything is deterministic: closes only, no clock, no randomness, no
-// network, no files. Sells are sized by notional (units worth $101 at the
-// latest close) so a dip never pushes a partial sell under the $100
-// minimum-notional floor, and no state changes until a fill is reported.
-// If the position ever reaches zero, the scalp state resets to 'none' so
-// a core exit cannot strand the scalp leg in 'held' with nothing to sell.
+// Sells are sized by notional: a sell is always worth at least $101 at the
+// latest close, so a dip can never push a partial sell under the $100
+// minimum-notional floor. When the position hits zero the scalper's state
+// resets, so a trend exit can never strand it in "holding" with nothing
+// left to sell.
 
-import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-const RESERVE_QUOTE = 100_000_000n; // $100 kept in cash for the scalp leg
-const SCALP_NOTIONAL = 100_000_000n; // $100 per scalp buy
-const SCALP_SELL_NOTIONAL = 101_000_000n; // sell units worth $101 at the close
-const MIN_NOTIONAL = 100_000_000n; // $100, the harness floor
-const MAX_SLIPPAGE_BPS = 150; // 1.5%: widest 1-minute move on dev is ~0.52%
+const TICKER = 'CBBTC';
 
-// Core: 90-bar return thresholds, as fractions.
-const CORE_WINDOW = 90;
-const CORE_ENTER_1 = 0.001;
-const CORE_ENTER_2 = 0.010;
-const CORE_EXIT = -0.012;
+// --- tuned constants (bps unless noted) ------------------------------------
+const LOOKBACK = 90; // bars behind the 90-bar trend return
+const RIDER_FIRST = 10; // +0.10%: first tranche trigger
+const RIDER_SECOND = 100; // +1.00%: second tranche trigger
+const RIDER_ABANDON = -120; // -1.20%: liquidate the trend leg
+const DIP_NORMAL = 4; // scalp buy: minute down 4 bps or more
+const DIP_BEHIND = 2; // behind pace: buy on a 2 bp dip
+const DIP_AHEAD = 5; // ahead of pace: wait for a 5 bp dip
+const POP_NORMAL = 15; // scalp sell: minute up 15 bps or more
+const HOLD_NORMAL = 20; // scalp sell: after 20 bars held
+const HOLD_BEHIND = 6; // behind pace: sell after 6 bars held
+const PACE_PER = 26; // target fills ...
+const PACE_WINDOW = 240; // ... per this many scored bars
+const SCALP_TICKET = 100_000_000n; // $100 per scalp buy, in quote units
+const CASH_BUFFER = 100_000_000n; // $100 the trend leg never touches
+const SELL_FLOOR = 101_000_000n; // a sell is worth at least $101
+const MAX_SLIP = 200; // max slippage allowed on any order, bps
 
-// Overlay: 1-minute return thresholds, in basis points.
-const TARGET_TRADES_PER_240 = 26;
-const OV_BUY_ON = 4;
-const OV_BUY_BEHIND = 2;
-const OV_BUY_AHEAD = 5;
-const OV_SELL_BPS = 15;
-const OV_HOLD_ON = 20;
-const OV_HOLD_BEHIND = 6;
-const OV_HOLD_AHEAD = 30;
-
-type ScalpState = 'none' | 'buying' | 'held' | 'selling';
-
-const closes: number[] = []; // raw close units; scale cancels in returns
-let trades = 0; // filled orders, counted from the batches' fills
-let orderNo = 1;
-
-let coreQty = 0n; // filled core quantity
-let coreTranche2 = false; // tranche 2 already bought
-let corePending = false; // a core order is out, fill not yet seen
-let scalp: ScalpState = 'none';
-let scalpSince = -1_000_000; // seq the scalp buy filled on
+// --- per-run bookkeeping ----------------------------------------------------
+const closes: bigint[] = []; // latest closes, oldest first (capped)
+let fillsDone = 0; // filled orders so far (drives the pace keeper)
+let scoredBars = 0; // non-warmup batches answered
+let trendQty = 0n; // units bought by the trend leg, still held
+let trendStep = 0; // 0 flat, 1 first tranche in, 2 fully in
+let scalpQty = 0n; // units bought by the scalper, still held
+let scalpHolding = false; // scalper currently owns a ticket
+let scalpAge = 0; // bars since the scalper's ticket filled
+let idCounter = 0; // client ids: "t<n>" trend, "s<n>" scalp
 
 function nextId(prefix: string): string {
-  return `${prefix}-${orderNo++}`;
+  idCounter += 1;
+  return `${prefix}${idCounter}`;
 }
 
-/** Smallest qty whose value at `close` (raw price units) is >= `notional`. */
-function qtyForNotional(close: bigint, notional: bigint): bigint {
-  // value(q, p) = q * p / 10^7, so q >= notional * 10^7 / p.
-  return (notional * 10_000_000n + close - 1n) / close;
+/** Return of `now` against `then`, in basis points (truncated toward zero). */
+function returnBps(now: bigint, then: bigint): bigint {
+  if (then <= 0n) return 0n;
+  return ((now - then) * 10_000n) / then;
 }
 
-function ret90(): number {
-  const n = closes.length;
-  if (n <= CORE_WINDOW) return 0;
-  return closes[n - 1] / closes[n - 1 - CORE_WINDOW] - 1;
+/** Units of the symbol worth `notional` quote units at `price`. */
+function unitsFor(state: BarsState, notional: bigint, price: bigint): bigint {
+  const sym = state.symbols.get(TICKER);
+  if (sym === undefined || price <= 0n) return 0n;
+  const up = 10n ** BigInt(sym.qty_scale + sym.price_scale);
+  const down = price * 10n ** BigInt(state.hello.capital.quote_scale);
+  return (notional * up) / down;
 }
 
-function ret1(): number {
-  const n = closes.length;
-  if (n < 2) return 0;
-  return closes[n - 1] / closes[n - 2] - 1;
+/** How much of the symbol the account holds right now, in units. */
+function heldUnits(state: BarsState): bigint {
+  return state.positions.get(TICKER)?.qty ?? 0n;
+}
+
+/**
+ * Fold this batch's fills into the leg bookkeeping. Fills are the only source
+ * of truth for what each leg owns: an order is never assumed filled until the
+ * harness reports it, and a rejection changes nothing.
+ */
+function absorbFills(state: BarsState, batch: Batch): void {
+  for (const fill of batch.fills) {
+    if (fill.symbol !== TICKER || fill.status !== 'filled') continue;
+    fillsDone += 1;
+    const qty = BigInt(fill.qty);
+    if (fill.side === 'buy') {
+      if (fill.client_id.startsWith('t')) {
+        trendQty += qty;
+        trendStep = trendStep < 2 ? trendStep + 1 : 2;
+      } else if (fill.client_id.startsWith('s')) {
+        scalpQty += qty;
+        scalpHolding = true;
+        scalpAge = 0;
+      }
+    } else {
+      // A sell spends the named leg first, then the other leg if it must.
+      let rest = qty;
+      if (fill.client_id.startsWith('t')) {
+        const fromTrend = trendQty < rest ? trendQty : rest;
+        trendQty -= fromTrend;
+        rest -= fromTrend;
+        if (trendQty === 0n) trendStep = 0;
+        scalpQty -= rest < scalpQty ? rest : scalpQty;
+      } else {
+        const fromScalp = scalpQty < rest ? scalpQty : rest;
+        scalpQty -= fromScalp;
+        rest -= fromScalp;
+        trendQty -= rest < trendQty ? rest : trendQty;
+        if (trendQty === 0n) trendStep = 0;
+      }
+    }
+  }
+  // Self-heal: the legs must add up to the real position, and an empty
+  // position means both legs are flat — including the scalper's state.
+  const total = heldUnits(state);
+  if (total === 0n) {
+    trendQty = 0n;
+    scalpQty = 0n;
+    trendStep = 0;
+    scalpHolding = false;
+    scalpAge = 0;
+  } else {
+    if (scalpQty > total) scalpQty = total;
+    trendQty = total - scalpQty;
+    if (trendQty === 0n) trendStep = 0;
+    scalpHolding = scalpQty > 0n;
+  }
+}
+
+/** Decide this batch's orders. One reply, at most a few orders. */
+function decide(state: BarsState, batch: Batch): OrderInput[] {
+  absorbFills(state, batch);
+  const bar = batch.bars.find((b) => b.symbol === TICKER);
+  if (bar === undefined) return []; // CBBTC absent this minute: sit out
+  if (state.warmingUp) {
+    closes.push(BigInt(bar.c));
+    if (closes.length > LOOKBACK + 1) closes.shift();
+    return []; // warm-up bars build history; orders on them are rejected
+  }
+  scoredBars += 1;
+
+  const close = BigInt(bar.c);
+  const prevClose = closes.length > 0 ? closes[closes.length - 1] : close;
+  closes.push(close);
+  if (closes.length > LOOKBACK + 1) closes.shift();
+
+  const minuteMove = returnBps(close, prevClose);
+  const trendMove =
+    closes.length > LOOKBACK
+      ? returnBps(close, closes[closes.length - 1 - LOOKBACK])
+      : 0n;
+
+  if (scalpHolding) scalpAge += 1;
+
+  // Pace keeper: how many fills should have happened by now, versus how
+  // many did. A one-trade deadband around the target keeps the scalper from
+  // flipping between "behind" and "ahead" on fractional expectations early
+  // in the window, when a single fill swings the comparison either way.
+  const expectedFills = (scoredBars * PACE_PER) / PACE_WINDOW;
+  const behind = fillsDone < expectedFills - 1;
+  const ahead = fillsDone > expectedFills + 1;
+
+  const orders: OrderInput[] = [];
+  const total = heldUnits(state);
+  const cash = state.cash;
+
+  // --- Leg A: trend rider ---------------------------------------------------
+  if (trendQty > 0n && trendMove < BigInt(RIDER_ABANDON)) {
+    // Liquidate the whole trend leg. If its value slipped under the sell
+    // floor, take the rest of the position with it so the sell stays legal.
+    let sellQty = trendQty;
+    if (state.value(TICKER, sellQty, close) < SELL_FLOOR) sellQty = total;
+    orders.push({ side: 'sell', symbol: TICKER, qty: sellQty, max_slippage_bps: MAX_SLIP, client_id: nextId('t') });
+  } else if (trendStep === 0 && trendMove > BigInt(RIDER_FIRST)) {
+    const deployable = cash > CASH_BUFFER ? cash - CASH_BUFFER : 0n;
+    const ticket = deployable / 2n;
+    if (ticket >= SCALP_TICKET) {
+      orders.push({ side: 'buy', symbol: TICKER, notional_quote_units: ticket, max_slippage_bps: MAX_SLIP, client_id: nextId('t') });
+    }
+  } else if (trendStep === 1 && trendMove > BigInt(RIDER_SECOND)) {
+    const deployable = cash > CASH_BUFFER ? cash - CASH_BUFFER : 0n;
+    if (deployable >= SCALP_TICKET) {
+      orders.push({ side: 'buy', symbol: TICKER, notional_quote_units: deployable, max_slippage_bps: MAX_SLIP, client_id: nextId('t') });
+    }
+  }
+
+  // --- Leg B: paced dip scalper ---------------------------------------------
+  const dipTrigger = behind ? DIP_BEHIND : ahead ? DIP_AHEAD : DIP_NORMAL;
+  const holdLimit = behind ? HOLD_BEHIND : HOLD_NORMAL;
+  if (scalpHolding) {
+    const pop = minuteMove >= BigInt(POP_NORMAL);
+    const stale = scalpAge >= holdLimit;
+    if (pop || stale) {
+      // Sell the scalper's ticket. If it is worth less than the floor, size
+      // the sell up to $101 so it clears the minimum-notional rule.
+      let sellQty = scalpQty;
+      if (state.value(TICKER, sellQty, close) < SELL_FLOOR) {
+        sellQty = unitsFor(state, SELL_FLOOR, close);
+        if (sellQty > total) sellQty = total;
+      }
+      if (sellQty > 0n) {
+        orders.push({ side: 'sell', symbol: TICKER, qty: sellQty, max_slippage_bps: MAX_SLIP, client_id: nextId('s') });
+      }
+    }
+  } else if (minuteMove <= BigInt(-dipTrigger)) {
+    // One fresh $100 ticket, only if the cash is actually there. The trend
+    // leg's second tranche leaves exactly the buffer behind, so a scalp buy
+    // and a trend buy in the same reply can never overspend the cash.
+    const spent = orders.reduce((sum, o) => (o.side === 'buy' ? sum + BigInt(o.notional_quote_units) : sum), 0n);
+    if (cash - spent >= SCALP_TICKET) {
+      orders.push({ side: 'buy', symbol: TICKER, notional_quote_units: SCALP_TICKET, max_slippage_bps: MAX_SLIP, client_id: nextId('s') });
+    }
+  }
+
+  return orders;
 }
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch) {
-    // Fold this batch's fills in first: state only changes on a fill.
-    for (const fill of batch.fills) {
-      if (fill.symbol !== SYMBOL) continue;
-      const id = fill.client_id;
-      if (fill.status === 'filled') {
-        trades++;
-        const qty = BigInt(fill.qty);
-        if (id.startsWith('t1-')) {
-          coreQty += qty;
-          corePending = false;
-        } else if (id.startsWith('t2-')) {
-          coreQty += qty;
-          coreTranche2 = true;
-          corePending = false;
-        } else if (id.startsWith('cx-')) {
-          coreQty -= qty;
-          if (coreQty < 0n) coreQty = 0n;
-          coreTranche2 = false;
-          corePending = false;
-        } else if (id.startsWith('s-')) {
-          scalp = 'held';
-        } else if (id.startsWith('sx-')) {
-          scalp = 'none';
-        }
-      } else if (fill.status === 'rejected') {
-        // The order never landed: free its leg to try again next bar.
-        if (id.startsWith('t1-') || id.startsWith('t2-') || id.startsWith('cx-')) corePending = false;
-        else if (id.startsWith('s-')) scalp = 'none';
-        else if (id.startsWith('sx-')) scalp = 'held';
-      }
-    }
-
-    if (state.warmingUp) return [];
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar === undefined) return []; // a gap minute: decide nothing
-    closes.push(Number(bar.c));
-
-    const orders: (BuyInput | SellInput)[] = [];
-    let spent = 0n; // buys decided in this reply, against the cash on hand
-    const totalQty = state.positions.get(SYMBOL)?.qty ?? 0n;
-    if (coreQty > totalQty) coreQty = totalQty;
-    if (totalQty === 0n) {
-      // Flat: nothing to sell, so reset both legs (a core exit may have
-      // emptied a held scalp position).
-      coreQty = 0n;
-      coreTranche2 = false;
-      scalp = 'none';
-    }
-
-    // ---- core: two-tranche 90-bar momentum ----
-    const r90 = ret90();
-    if (coreQty > 0n && !corePending) {
-      if (r90 < CORE_EXIT) {
-        // Exit the core only; a held scalp rides on.
-        let q = coreQty;
-        if (state.value(SYMBOL, q) < MIN_NOTIONAL) q = totalQty;
-        if (q > 0n) {
-          orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('cx') });
-          corePending = true;
-        }
-      } else if (!coreTranche2 && r90 > CORE_ENTER_2) {
-        const amt = state.cash - spent - RESERVE_QUOTE;
-        if (amt >= MIN_NOTIONAL) {
-          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('t2') });
-          spent += amt;
-          corePending = true;
-        }
-      }
-    } else if (coreQty === 0n && !corePending && r90 > CORE_ENTER_1) {
-      const amt = (state.cash - spent - RESERVE_QUOTE) / 2n;
-      if (amt >= MIN_NOTIONAL) {
-        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('t1') });
-        spent += amt;
-        corePending = true;
-      }
-    }
-
-    // ---- overlay: paced $100 scalp on 1-minute returns ----
-    const paceTarget = ((state.seq + 1) * TARGET_TRADES_PER_240) / 240;
-    const behind = trades < paceTarget - 1;
-    const ahead = trades > paceTarget + 2;
-    const buyBps = behind ? OV_BUY_BEHIND : ahead ? OV_BUY_AHEAD : OV_BUY_ON;
-    const holdBars = behind ? OV_HOLD_BEHIND : ahead ? OV_HOLD_AHEAD : OV_HOLD_ON;
-    const r1bps = ret1() * 10_000;
-    if (scalp === 'none') {
-      const cashLeft = state.cash - spent;
-      if (r1bps <= -buyBps && cashLeft >= SCALP_NOTIONAL) {
-        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SCALP_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('s') });
-        scalp = 'buying';
-        scalpSince = state.seq; // hold time counts from the buy decision, like the backtest
-      }
-    } else if (scalp === 'held') {
-      if (r1bps >= OV_SELL_BPS || state.seq - scalpSince >= holdBars) {
-        const close = state.close(SYMBOL);
-        if (close !== null && totalQty > 0n) {
-          let q = qtyForNotional(close, SCALP_SELL_NOTIONAL);
-          if (q > totalQty) q = totalQty;
-          if (q > 0n) {
-            orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('sx') });
-            scalp = 'selling';
-          }
-        }
-      }
-    }
-    return orders;
+  onBatch(state, batch) {
+    return decide(state, batch);
   },
 });
